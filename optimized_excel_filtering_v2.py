@@ -9,6 +9,7 @@ import warnings
 import pandas as pd
 import numpy as np
 from scipy.signal import savgol_filter
+from scipy.stats import theilslopes
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 # --- GLOBALS ---
@@ -63,6 +64,16 @@ SWING_SPEED_BY_EXPERIMENT = {"groundwalk": 0.1, "gridwalk": 0.1, "beamwalk": 0.0
 SWING_SPEED_BY_SPECIES = {"0": SWING_SPEED_BY_EXPERIMENT,
                           "1": {"groundwalk": 0.1, "gridwalk": 0.1, "beamwalk": 0.03}}
 FLOOR_PCT = 10               # floor = 10th percentile of left hind toe Y (90th in the upside-down right view)
+BEAM_STILL_M = 0.0005        # beamwalk: m/frame; a front toe moving less than this is standing on the beam
+BEAM_MIN_FRAMES = 30         # beamwalk: fewer standing front-toe frames than this = no beam line (heights left as is)
+# beamwalk: beam tilt (dY/dX of the beam line) per view. 1405 sessions (old + new setup): right -18..-3, left -12..-2
+# mm/m (5-95%). A fit outside the range (animal barely moves, or stands with a front paw lifted) uses the default.
+BEAM_SLOPE_RANGE = {'Right': (-0.025, 0.0), 'Left': (-0.020, 0.002)}
+BEAM_SLOPE_DEFAULT = {'Right': -0.010, 'Left': -0.007}  # medians of those sessions
+# beamwalk: beam level (line at X = 0, m) seen per camera setup over those sessions, +-3 mm. Outside = the front toes
+# were not on the beam (e.g. 3886_44W_01: animal hanging below it): warn. The old setup moved between recording days.
+BEAM_LEVEL_RANGE = {"old": {'Right': (0.417, 0.452), 'Left': (-0.011, 0.010)},
+                    "new": {'Right': (0.416, 0.435), 'Left': (-0.013, 0.002)}}
 FROZEN_MIN_REPEATS = 1      # a marker whose X and Y repeat EXACTLY for this many frames is a tracker placeholder
                              # (real smoothed positions always change a little, even on a resting paw)
 # Implausible-position checks (v2). Real paw moves in a clean session: <= ~18 mm/frame; tracking jumps: 40-65 mm.
@@ -134,8 +145,10 @@ def _savgol(s, deriv, dt):
     return pd.Series(savgol_filter(filled, 5, 2, deriv=deriv, delta=dt), index=s.index).where(s.notna())
 
 
-def kinematics_from_positions(pos, kin):
+def kinematics_from_positions(pos, kin, signed_left=False):
     """Rebuild every Kinematics column that has a known formula from the position sheet (see note above).
+    signed_left (beamwalk): no abs() on left-view markers (Nose Height, Tail Tip Height). Their Y sits around
+    the beam (0), and abs() turned a tail hanging 5 cm below the beam into 5 cm above it.
     Returns (dataframe in the sheet's column order, list of columns kept from the sheet)."""
     out = pd.DataFrame({'Time': pos['Time']}, index=pos.index)
     dt = pos['Time'].diff().median()
@@ -146,8 +159,10 @@ def kinematics_from_positions(pos, kin):
             continue
         val = None
         if col in Y_METRICS:
-            x, y = _xy(pos, Y_METRICS[col][0])
-            val = None if y is None else (y.abs() if Y_METRICS[col][1] else y)
+            marker, take_abs = Y_METRICS[col]
+            x, y = _xy(pos, marker)
+            take_abs = take_abs and not (signed_left and 'LeftView' in marker)
+            val = None if y is None else (y.abs() if take_abs else y)
         elif col in DIST_METRICS:
             (x1, y1), (x2, y2) = (_xy(pos, m) for m in DIST_METRICS[col])
             val = None if x1 is None or x2 is None else np.hypot(x1 - x2, y1 - y2)
@@ -190,6 +205,49 @@ def session_floors(raw_win):
     floor_r = raw_win[r].abs().quantile(1 - FLOOR_PCT / 100) if r in raw_win and raw_win[r].notna().any() else None
     floor_l = raw_win[l].quantile(FLOOR_PCT / 100) if l in raw_win and raw_win[l].notna().any() else None
     return floor_r, floor_l
+
+
+def beam_lines(win):
+    """(beamwalk) Top of the beam in each side view as a line Y = a + b*X, fitted (Theil-Sen, robust to
+    outliers) to the FRONT toe while it stands still. Returns ((b, a) right view, (b, a) left view), None
+    where there are fewer than BEAM_MIN_FRAMES standing frames.
+    Why not the ground rule (low percentile of the hind toe): on the 15 test sessions (2199_1R, 4-20 weeks)
+    - the beam is tilted in the image: its Y changes 6-17 mm per metre of X, i.e. 5-10 mm along the walk;
+    - its level changes between recording weeks by up to 15 mm (8W and 20W vs 4/12/16W), so no constant fits;
+    - the hind toes spend long stretches 10-15 mm below the beam (8W_01: the whole walk), which pulls any hind
+      toe percentile or density peak down to the slip level;
+    - the front toe while standing sits on the line within +-2-3 mm in every session.
+    Checked on 1405 sessions (old + new setup): sessions recorded the same day agree within ~1 mm, while the
+    level moves 421-449 mm (right view) between recording days, even within one setup.
+    A slope outside BEAM_SLOPE_RANGE is replaced by BEAM_SLOPE_DEFAULT (intercept refitted); the third value
+    returned lists the views where that happened."""
+    lines, defaulted = [], []
+    for side in ('Right', 'Left'):
+        x, y = _xy(win, f'Paw/Tao/Front/{side}')
+        line = None
+        if x is not None:
+            y = y.abs() if side == 'Right' else y
+            still = (np.hypot(x.diff(), y.diff()) < BEAM_STILL_M) & x.notna() & y.notna()
+            if still.sum() >= BEAM_MIN_FRAMES:
+                b, a = theilslopes(y[still], x[still])[:2]
+                lo, hi = BEAM_SLOPE_RANGE[side]
+                if not lo <= b <= hi:
+                    b = BEAM_SLOPE_DEFAULT[side]
+                    a = (y[still] - b * x[still]).median()
+                    defaulted.append(side)
+                line = (b, a)
+        lines.append(line)
+    return lines[0], lines[1], defaulted
+
+
+def beam_y(pos, col, line):
+    """Beam top under the marker of a height column, frame by frame (at the marker's own X). Columns with no
+    known marker use the nose X (where the body is)."""
+    b, a = line
+    x = _xy(pos, Y_METRICS[col][0])[0] if col in Y_METRICS else None
+    if x is None:
+        x = pos.get('/Feature/Head/Nose_X', pd.Series(np.nan, index=pos.index))
+    return a + b * x
 
 
 def measured_markers():
@@ -425,7 +483,7 @@ def filter_excel_by_column(file_info_tuple, choice, animal_choice, experiment, o
             pos_real, implausible, jumps, spikes = mask_implausible(
                 pos_holds, last_index, MAX_JUMP_BY_SPECIES.get(str(animal_choice), MAX_JUMP_M))
             raw_win_real = pos_real.iloc[start_index : last_index + 1]
-            df_kin_full, kept = kinematics_from_positions(pos_real, df_kin_clean)
+            df_kin_full, kept = kinematics_from_positions(pos_real, df_kin_clean, signed_left=experiment == "beamwalk")
             if kept:
                 captured_warnings.append(f"Kept from Kinematics sheet (no formula / markers missing): {', '.join(kept)}")
             df_kin_filtered = df_kin_full.iloc[start_index : last_index + 1].copy()
@@ -510,14 +568,41 @@ def filter_excel_by_column(file_info_tuple, choice, animal_choice, experiment, o
             if floor_mode == "auto":
                 # Floor from the same frames the heights are kept for (before the height cutoff)
                 height_win = raw_heights if hind_timestamp is None else raw_heights[raw_heights['Time'] <= hind_timestamp]
-                floor_r, floor_l = session_floors(height_win)
-                if right_cols and floor_r is not None:
-                    df_kin_filtered[right_cols] = floor_r - df_kin_filtered[right_cols]
-                if left_cols and floor_l is not None:
-                    df_kin_filtered[left_cols] = df_kin_filtered[left_cols] - floor_l
+                beam = experiment == "beamwalk"
+                if beam:
+                    # Beam: tilted line from the standing front toe over the WHOLE walk (see beam_lines); heights
+                    # are relative to the beam under each marker, so a paw below the beam is negative.
+                    floor_r, floor_l, defaulted = beam_lines(raw_win_real)
+                    if defaulted:
+                        captured_warnings.append(
+                            f"Beam tilt could not be fitted in the {' and '.join(defaulted)} view (front toe standing "
+                            f"over too short a stretch, or lifted): typical tilt used, only the beam level was fitted.")
+                    ranges = BEAM_LEVEL_RANGE.get(old_or_new, {})
+                    off = [f"{side} view {line[1]:.4f} m (expected {lo}-{hi})"
+                           for side, line in (('Right', floor_r), ('Left', floor_l)) if line is not None
+                           for lo, hi in [ranges.get(side, (-np.inf, np.inf))] if not lo <= line[1] <= hi]
+                    if off:
+                        captured_warnings.append(
+                            f"CHECK THIS VIDEO: beam level outside the range seen for the {old_or_new} setup ("
+                            + "; ".join(off) + "). The front toes were probably not on the beam (animal hanging or "
+                            "turning), so heights in this session are not reliable.")
+                    pos_h = pos_real.loc[df_kin_filtered.index]
+                    for c in (right_cols if floor_r is not None else []):
+                        df_kin_filtered[c] = beam_y(pos_h, c, floor_r) - df_kin_filtered[c]
+                    for c in (left_cols if floor_l is not None else []):
+                        df_kin_filtered[c] = df_kin_filtered[c] - beam_y(pos_h, c, floor_l)
+                else:
+                    floor_r, floor_l = session_floors(height_win)
+                    if right_cols and floor_r is not None:
+                        df_kin_filtered[right_cols] = floor_r - df_kin_filtered[right_cols]
+                    if left_cols and floor_l is not None:
+                        df_kin_filtered[left_cols] = df_kin_filtered[left_cols] - floor_l
                 if (right_cols and floor_r is None) or (left_cols and floor_l is None):
                     toe_cols = ('/Feature/Paw/Tao/Hind/Right_Y', '/Feature/Paw/Tao/Hind/Left_Y')
-                    if not all(c in raw_win for c in toe_cols):
+                    if beam:
+                        reason = (f"fewer than {BEAM_MIN_FRAMES} frames with a front toe standing on the beam, "
+                                  f"or front toe columns missing")
+                    elif not all(c in raw_win for c in toe_cols):
                         reason = "hind toe columns missing"
                     elif height_win.empty and hind_timestamp is not None and not raw_win.empty:
                         reason = (f"height cutoff ({hind_timestamp:.2f}s) is before the movement window starts "
@@ -528,8 +613,9 @@ def filter_excel_by_column(file_info_tuple, choice, animal_choice, experiment, o
                     else:
                         reason = "hind toe has no tracked positions in the window"
                     captured_warnings.append(f"Floor not estimated ({reason}); heights left as is.")
-                info.append(f"floor R={floor_r if floor_r is None else round(floor_r, 4)} "
-                            f"L={floor_l if floor_l is None else round(floor_l, 4)}")
+                def fmt(f):  # beam line (slope, intercept) or floor value
+                    return None if f is None else (f"{f[1]:.4f}{f[0]:+.4f}*X" if isinstance(f, tuple) else round(f, 4))
+                info.append(f"{'beam' if beam else 'floor'} R={fmt(floor_r)} L={fmt(floor_l)}")
             else:  # fixed: original SUBTRACTION_MAP / OFFSET_MAP values
                 combo = (animal_choice, experiment, old_or_new)
                 value_to_subtract, value_to_add_offset = SUBTRACTION_MAP.get(combo), OFFSET_MAP.get(combo)
@@ -689,8 +775,8 @@ def main():
     experiment = get_valid_input("Experiment type: ", ["groundwalk", "gridwalk", "beamwalk", "swimming"], "Invalid experiment.")
     old_or_new = get_valid_input("Old or New settings? ", ["old", "new"], "Choose 'old' or 'new'.")
     height_cutoff = get_valid_input("Apply hind paw height cutoff? (yes/no): ", ["yes", "no"], "Choose 'yes' or 'no'.")
-    floor_mode = get_valid_input("Floor reference - auto (measured per session) or fixed (old/new constants)? ",
-                                 ["auto", "fixed"], "Choose 'auto' or 'fixed'.")
+    floor_mode = get_valid_input("Floor reference - auto (measured per session, Enter) or fixed (old/new constants)? ",
+                                 ["", "auto", "fixed"], "Choose 'auto' or 'fixed'.") or "auto"
     default_swing = default_swing_speed(animal_choice, experiment)
     while True:
         sw = input(f"Paw swing speed threshold in m/s (Enter = {default_swing} for {experiment}, 0 = keep stance frames): ").strip()
