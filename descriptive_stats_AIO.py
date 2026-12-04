@@ -17,13 +17,19 @@ STAT_SHEETS = {
 }
 
 
+def natural_key(s):
+    """Sort key that orders embedded numbers by value (M2 before M10), ignoring case."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(s))]
+
+
 def sort_by_ids(df, col="Ids"):
-    """Natural-sort rows by the ID column (M2 before M10). Stable, so rows sharing an ID keep their order."""
+    """
+    Natural-sort rows by the ID column (M2 before M10). The sort is stable, so rows
+    sharing an ID keep their previous order (trials, tags, source file).
+    """
     if col not in df.columns:
         return df
-    def key(i):
-        return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(df[col].iat[i]))]
-    return df.iloc[sorted(range(len(df)), key=key)].reset_index(drop=True)
+    return df.iloc[sorted(range(len(df)), key=lambda i: natural_key(df[col].iat[i]))].reset_index(drop=True)
 
 
 def week_to_timepoint(weeks, start_week=4, interval=4):
@@ -33,6 +39,79 @@ def week_to_timepoint(weeks, start_week=4, interval=4):
     """
     offset = weeks - start_week
     return offset // interval + 1, offset % interval == 0
+
+
+def parse_file_id(file_name, user_tags=None, start_week=4, interval=4):
+    """
+    Build the IDs of one data file from its name (shared by both statistics scripts and their UI previews).
+
+    original_id:  name up to _out_ (or without the extension and a trailing _filtered), dates removed.
+    base_id:      original_id without the trial number (_1, _01, ...).
+    pure_base_id: base_id without tags, week (44W) and timepoint (T1) parts.
+    Tags match whole _-separated parts, ignoring case, and may contain _ themselves (e.g. Sh_ERCC6).
+    The tag value is the code as the user typed it. off_week is a week not on the schedule, else None.
+    """
+    parts = file_name.split("_")
+    if "out" in parts:
+        original_id = "_".join(parts[:parts.index("out")])
+    else:
+        original_id = re.sub(r"_?filtered$", "", os.path.splitext(file_name)[0], flags=re.I)
+    # Drop date parts (e.g. _09.07.26 or _09-07-2026) before the trial regex, which would otherwise match "_09."
+    original_id = re.sub(r"_\d{1,4}[.-]\d{1,2}[.-]\d{1,4}(?=_|$)", "", original_id)
+    base_id = re.sub(r"_\d{1,2}(?=_|\.|$)", "", original_id, count=1)
+
+    # Longest tags first, so Sh_ERCC6 wins over Sh
+    tags, rest = {}, base_id
+    for code in sorted(user_tags or {}, key=len, reverse=True):
+        rest, found = re.subn(rf"(?:^|_){re.escape(code)}(?=_|$)", "", rest, count=1, flags=re.I)
+        if found:
+            tags.setdefault(user_tags[code], code)
+
+    timepoint, off_week, clean_parts = None, None, []
+    for p in filter(None, rest.split("_")):
+        t_match = re.fullmatch(r"T(\d+)", p, re.I)
+        week_match = re.fullmatch(r"(\d+)W", p, re.I)
+        if t_match and timepoint is None:
+            timepoint = int(t_match.group(1))
+        elif week_match and timepoint is None:
+            timepoint, aligned = week_to_timepoint(int(week_match.group(1)), start_week, interval)
+            off_week = None if aligned else int(week_match.group(1))
+        else:
+            clean_parts.append(p)
+
+    return {"original_id": original_id, "base_id": base_id, "pure_base_id": "_".join(clean_parts),
+            "tags": tags, "timepoint": timepoint, "off_week": off_week}
+
+
+def parse_removals(text):
+    """Comma-separated text to remove from IDs -> list of non-empty pieces."""
+    return [t.strip() for t in (text or "").split(",") if t.strip()]
+
+
+def strip_id_text(id_str, removals):
+    """Remove each piece of text from an ID (literal, ignoring case) and tidy leftover underscores.
+    An ID that would become empty is kept as it was."""
+    out = id_str
+    for text in removals:
+        out = re.sub(re.escape(text), "", out, flags=re.I)
+    return re.sub(r"_{2,}", "_", out).strip("_ ") or id_str
+
+
+def preview_ids(folder, id_key, user_tags=None, removals=()):
+    """Unique output IDs for the *filtered.xlsx files in folder, naturally sorted. Reads file names only."""
+    names = [p for p in os.listdir(folder) if p.lower().endswith("filtered.xlsx") and not p.startswith("~$")]
+    return sorted({strip_id_text(parse_file_id(n, user_tags)[id_key], removals) for n in names}, key=natural_key)
+def ask_id_removals(folder, id_key, user_tags=None):
+    """Show the IDs the files will get and let the user remove unwanted text from them."""
+    removals = []
+    while True:
+        ids = preview_ids(folder, id_key, user_tags, removals)
+        print(f"\nDetected IDs ({len(ids)}): {', '.join(ids)}")
+        print(f"Text removed so far: {', '.join(removals) or 'none'}")
+        text = input("Text to remove from IDs (comma-separated, 'reset' to undo, Enter to accept): ").strip()
+        if not text:
+            return removals
+        removals = [] if text.lower() == 'reset' else removals + parse_removals(text)
 
 
 def extract_data_from_excel(file_path, user_tags, start_week=4, interval=4):
@@ -62,41 +141,13 @@ def extract_data_from_excel(file_path, user_tags, start_week=4, interval=4):
     if df_filtered is None:
         return {'error': f"[ERROR] Error reading {file_id}: {'; '.join(read_errors)}"}
 
-    parts = file_id.split("_")
-    file_id_split = "_".join(parts[:parts.index("out")]) if "out" in parts else file_id
-    # Drop date parts (e.g. _09.07.26 or _09-07-2026) before the trial regex, which would otherwise match "_09."
-    file_id_split = re.sub(r'_\d{1,4}[.-]\d{1,2}[.-]\d{1,4}(?=_|$)', '', file_id_split)
-
-    # 1. Apply trial number removal for subject base_id
-    cleaned_id_str = re.sub(r'_\d{1,2}(?=_|\.|$)', '', file_id_split, count=1)
-
-    # 2. Extract Tags Dynamically based on user input.
+    # 1-2. IDs, tags and timepoint from the file name.
     # Tag meaning is the output column name, the tag code is the cell value (e.g. F -> Gender gives Gender = F).
     # Week parts (e.g. 44W) become Timepoint via the protocol schedule (default start 4W, every 4W: 44W -> 11).
     # Timepoint parts (e.g. T1) are already timepoints: T1 is the first timepoint week, T2 the next, ...
-    found_tags = {}
-    timepoint = None
-    clean_parts = []
-
-    user_tags_upper = {k.upper(): v for k, v in user_tags.items()}
-
-    for p in cleaned_id_str.split("_"):
-        p_upper = p.upper()
-        week_match = re.fullmatch(r'(\d+)W', p_upper)
-        t_match = re.fullmatch(r'T(\d+)', p_upper)
-        if t_match and timepoint is None:
-            timepoint = int(t_match.group(1))
-        elif week_match and timepoint is None:
-            weeks = int(week_match.group(1))
-            timepoint, aligned = week_to_timepoint(weeks, start_week, interval)
-            if not aligned:
-                print(f"[WARNING] {file_id}: {weeks}W is not on the schedule (start {start_week}W, every {interval}W). Using Timepoint {timepoint}.", flush=True)
-        elif p_upper in user_tags_upper:
-            found_tags[user_tags_upper[p_upper]] = p_upper
-        else:
-            clean_parts.append(p)
-
-    pure_base_id = "_".join(clean_parts)
+    ids = parse_file_id(file_id, user_tags, start_week, interval)
+    if ids['off_week'] is not None:
+        print(f"[WARNING] {file_id}: {ids['off_week']}W is not on the schedule (start {start_week}W, every {interval}W). Using Timepoint {ids['timepoint']}.", flush=True)
 
     # 3. Extract Header Row
     header_stats = ["Ids"] + df_filtered.iloc[0].iloc[1:].tolist()
@@ -122,10 +173,10 @@ def extract_data_from_excel(file_path, user_tags, start_week=4, interval=4):
         'error': None,
         'skipped': False,
         'file_path': file_path,
-        'original_id': file_id_split,
-        'pure_base_id': pure_base_id,
-        'tags': found_tags,
-        'timepoint': timepoint,
+        'original_id': ids['original_id'],
+        'pure_base_id': ids['pure_base_id'],
+        'tags': ids['tags'],
+        'timepoint': ids['timepoint'],
         'header_stats': header_stats,
         'extracted_stats': extracted_stats,
         'duration_val': duration_val
@@ -157,6 +208,7 @@ def main():
     print("\n--- DYNAMIC TAG CONFIGURATION ---")
     print("Enter filename tags and the column they go into (e.g. Tag: F -> Column: Gender). Enter 'done' when finished.")
     print("Week tags (e.g. 44W) and timepoint tags (e.g. T1) are detected automatically, do not add them here.")
+    print("Tags ignore case and may contain underscores (e.g. Sh_ERCC6). The cell gets the tag as you type it.")
     user_tags = {}
     while True:
         code = input("Tag (or 'done'): ").strip()
@@ -183,6 +235,7 @@ def main():
         return
 
     file_name = input('Output file name (leave empty for default): ')
+    removals = ask_id_removals(folder_input, 'pure_base_id' if should_group else 'original_id', user_tags)
 
     # --- 2. GET FILES ---
     file_paths = sorted([
@@ -231,7 +284,7 @@ def main():
         if master_header is None and res.get('header_stats'):
             master_header = ["Ids"] + tag_headers + res['header_stats'][1:]
 
-        current_id = res['pure_base_id'] if should_group else res['original_id']
+        current_id = strip_id_text(res['pure_base_id'] if should_group else res['original_id'], removals)
         current_tags = {**res['tags'], "Timepoint": res['timepoint']}
 
         # Align tag values to match master tag_headers
@@ -293,6 +346,13 @@ if __name__ == '__main__':
         assert week_to_timepoint(8, 2, 3) == (3, True)
         assert week_to_timepoint(9, 2, 3) == (3, False)  # off schedule
         assert week_to_timepoint(0, 3, 4) == (0, False)  # before first timepoint
+        ids = parse_file_id("CSB_XPC_3005L_T1_01_09.07.26_F_Sh_ERCC6_filtered.xlsx", {"F": "Gender", "SH_ERCC6": "Group", "Sh": "X"})
+        assert ids["original_id"] == "CSB_XPC_3005L_T1_01_F_Sh_ERCC6", ids        # no _out_: extension and _filtered dropped
+        assert ids["pure_base_id"] == "CSB_XPC_3005L", ids                         # underscore tag matched, ignoring case
+        assert ids["tags"] == {"Gender": "F", "Group": "SH_ERCC6"} and ids["timepoint"] == 1, ids
+        assert parse_file_id("M2_44W_1_DLC_out_x_filtered.xlsx")["original_id"] == "M2_44W_1_DLC"   # _out_ logic kept
+        assert strip_id_text("CSB_XPC_3005L", parse_removals("csb_xpc, ")) == "3005L"
+        assert strip_id_text("ABC", ["abc"]) == "ABC"                              # never empty
         print("selftest ok")
         sys.exit(0)
     freeze_support()

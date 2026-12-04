@@ -15,13 +15,101 @@ STAT_SHEETS = {
 }
 
 
+def natural_key(s):
+    """Sort key that orders embedded numbers by value (M2 before M10), ignoring case."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(s))]
+
+
 def sort_by_ids(df, col="Ids"):
-    """Natural-sort rows by the ID column (M2 before M10). Stable, so rows sharing an ID keep their order."""
+    """
+    Natural-sort rows by the ID column (M2 before M10). The sort is stable, so rows
+    sharing an ID keep their previous order (trials, tags, source file).
+    """
     if col not in df.columns:
         return df
-    def key(i):
-        return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(df[col].iat[i]))]
-    return df.iloc[sorted(range(len(df)), key=key)].reset_index(drop=True)
+    return df.iloc[sorted(range(len(df)), key=lambda i: natural_key(df[col].iat[i]))].reset_index(drop=True)
+
+
+def week_to_timepoint(weeks, start_week=4, interval=4):
+    """Map a week number to a timepoint: start_week -> 1, start_week + interval -> 2, ...
+
+    Returns (timepoint, aligned). aligned is False when the week is not on the protocol schedule.
+    """
+    offset = weeks - start_week
+    return offset // interval + 1, offset % interval == 0
+
+
+def parse_file_id(file_name, user_tags=None, start_week=4, interval=4):
+    """
+    Build the IDs of one data file from its name (shared by both statistics scripts and their UI previews).
+
+    original_id:  name up to _out_ (or without the extension and a trailing _filtered), dates removed.
+    base_id:      original_id without the trial number (_1, _01, ...).
+    pure_base_id: base_id without tags, week (44W) and timepoint (T1) parts.
+    Tags match whole _-separated parts, ignoring case, and may contain _ themselves (e.g. Sh_ERCC6).
+    The tag value is the code as the user typed it. off_week is a week not on the schedule, else None.
+    """
+    parts = file_name.split("_")
+    if "out" in parts:
+        original_id = "_".join(parts[:parts.index("out")])
+    else:
+        original_id = re.sub(r"_?filtered$", "", os.path.splitext(file_name)[0], flags=re.I)
+    # Drop date parts (e.g. _09.07.26 or _09-07-2026) before the trial regex, which would otherwise match "_09."
+    original_id = re.sub(r"_\d{1,4}[.-]\d{1,2}[.-]\d{1,4}(?=_|$)", "", original_id)
+    base_id = re.sub(r"_\d{1,2}(?=_|\.|$)", "", original_id, count=1)
+
+    # Longest tags first, so Sh_ERCC6 wins over Sh
+    tags, rest = {}, base_id
+    for code in sorted(user_tags or {}, key=len, reverse=True):
+        rest, found = re.subn(rf"(?:^|_){re.escape(code)}(?=_|$)", "", rest, count=1, flags=re.I)
+        if found:
+            tags.setdefault(user_tags[code], code)
+
+    timepoint, off_week, clean_parts = None, None, []
+    for p in filter(None, rest.split("_")):
+        t_match = re.fullmatch(r"T(\d+)", p, re.I)
+        week_match = re.fullmatch(r"(\d+)W", p, re.I)
+        if t_match and timepoint is None:
+            timepoint = int(t_match.group(1))
+        elif week_match and timepoint is None:
+            timepoint, aligned = week_to_timepoint(int(week_match.group(1)), start_week, interval)
+            off_week = None if aligned else int(week_match.group(1))
+        else:
+            clean_parts.append(p)
+
+    return {"original_id": original_id, "base_id": base_id, "pure_base_id": "_".join(clean_parts),
+            "tags": tags, "timepoint": timepoint, "off_week": off_week}
+
+
+def parse_removals(text):
+    """Comma-separated text to remove from IDs -> list of non-empty pieces."""
+    return [t.strip() for t in (text or "").split(",") if t.strip()]
+
+
+def strip_id_text(id_str, removals):
+    """Remove each piece of text from an ID (literal, ignoring case) and tidy leftover underscores.
+    An ID that would become empty is kept as it was."""
+    out = id_str
+    for text in removals:
+        out = re.sub(re.escape(text), "", out, flags=re.I)
+    return re.sub(r"_{2,}", "_", out).strip("_ ") or id_str
+
+
+def preview_ids(folder, id_key, user_tags=None, removals=()):
+    """Unique output IDs for the *filtered.xlsx files in folder, naturally sorted. Reads file names only."""
+    names = [p for p in os.listdir(folder) if p.lower().endswith("filtered.xlsx") and not p.startswith("~$")]
+    return sorted({strip_id_text(parse_file_id(n, user_tags)[id_key], removals) for n in names}, key=natural_key)
+def ask_id_removals(folder, id_key, user_tags=None):
+    """Show the IDs the files will get and let the user remove unwanted text from them."""
+    removals = []
+    while True:
+        ids = preview_ids(folder, id_key, user_tags, removals)
+        print(f"\nDetected IDs ({len(ids)}): {', '.join(ids)}")
+        print(f"Text removed so far: {', '.join(removals) or 'none'}")
+        text = input("Text to remove from IDs (comma-separated, 'reset' to undo, Enter to accept): ").strip()
+        if not text:
+            return removals
+        removals = [] if text.lower() == 'reset' else removals + parse_removals(text)
 
 
 def extract_data_from_excel(file_path):
@@ -51,13 +139,7 @@ def extract_data_from_excel(file_path):
     if df_filtered is None:
         return {'error': f"[ERROR] Error reading {file_name}: {'; '.join(read_errors)}"}
 
-    parts = file_name.split("_")
-    file_id_split = "_".join(parts[:parts.index("out")]) if "out" in parts else file_name
-    # Drop date parts (e.g. _09.07.26 or _09-07-2026) before the trial regex, which would otherwise match "_09."
-    file_id_split = re.sub(r'_\d{1,4}[.-]\d{1,2}[.-]\d{1,4}(?=_|$)', '', file_id_split)
-
-    # Remove the trial number (_1, _01, ...) to get the subject ID used for grouping
-    base_id = re.sub(r'_\d{1,2}(?=_|\.|$)', '', file_id_split, count=1)
+    ids = parse_file_id(file_name)
 
     # 1. Extract Header Row
     header_stats = ["Ids"] + df_filtered.iloc[0].iloc[1:].tolist()
@@ -83,8 +165,8 @@ def extract_data_from_excel(file_path):
         'error': None,
         'skipped': False,
         'file_path': file_path,
-        'original_id': file_id_split,
-        'base_id': base_id,
+        'original_id': ids['original_id'],
+        'base_id': ids['base_id'],
         'header_stats': header_stats,
         'extracted_stats': extracted_stats,
         'duration_val': duration_val
@@ -113,6 +195,7 @@ def main():
     group_choice = input("Do you want to group the means according to the detected IDs? (y/n): ").strip().lower()
     should_group = group_choice in ['y', 'yes']
     file_name = input('Output file name (leave empty for default): ')
+    removals = ask_id_removals(folder_input, 'base_id' if should_group else 'original_id')
 
     # --- 2. GET FILES ---
     file_paths = sorted([
@@ -154,7 +237,7 @@ def main():
         if master_header is None and res.get('header_stats'):
             master_header = res['header_stats']
 
-        current_id = res['base_id'] if should_group else res['original_id']
+        current_id = strip_id_text(res['base_id'] if should_group else res['original_id'], removals)
 
         for sheet_name, row_data in res['extracted_stats'].items():
             compiled_stats[sheet_name].append([current_id] + row_data)
