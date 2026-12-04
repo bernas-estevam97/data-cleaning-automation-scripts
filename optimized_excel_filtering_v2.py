@@ -1,4 +1,4 @@
-# v2 of optimized_excel_filtering.py: name-based columns, per-session floor, swing threshold, QC columns.
+# v2 (+v2.1 beam fixes) of optimized_excel_filtering.py: name-based columns, per-session floor, swing threshold, QC columns.
 import os
 import re
 import time
@@ -65,7 +65,11 @@ SWING_SPEED_BY_SPECIES = {"0": SWING_SPEED_BY_EXPERIMENT,
                           "1": {"groundwalk": 0.1, "gridwalk": 0.1, "beamwalk": 0.03}}
 FLOOR_PCT = 10               # floor = 10th percentile of left hind toe Y (90th in the upside-down right view)
 BEAM_STILL_M = 0.0005        # beamwalk: m/frame; a front toe moving less than this is standing on the beam
-BEAM_MIN_FRAMES = 30         # beamwalk: fewer standing front-toe frames than this = no beam line (heights left as is)
+BEAM_STILL_RETRY_M = 0.001   # beamwalk (v2.1): a view with too few standing frames at BEAM_STILL_M is retried with this
+                             # looser limit. The right (upside-down) view jitters more (front toe ~1.3-1.7 mm/frame vs
+                             # ~0.8-1.2 left), e.g. 2846_1RL_32W_03, 2872_2R_24W_03/28W_02 had 27-29 frames at 0.5 mm.
+BEAM_MIN_FRAMES = 30         # beamwalk: fewer standing front-toe frames than this (after the retry) = no beam line
+                             # (v2.1: that view's heights are blanked, not left as raw camera coordinates)
 # beamwalk: beam tilt (dY/dX of the beam line) per view. 1405 sessions (old + new setup): right -18..-3, left -12..-2
 # mm/m (5-95%). A fit outside the range (animal barely moves, or stands with a front paw lifted) uses the default.
 BEAM_SLOPE_RANGE = {'Right': (-0.025, 0.0), 'Left': (-0.020, 0.002)}
@@ -207,7 +211,7 @@ def session_floors(raw_win):
     return floor_r, floor_l
 
 
-def beam_lines(win):
+def beam_lines(win, still_m=None):
     """(beamwalk) Top of the beam in each side view as a line Y = a + b*X, fitted (Theil-Sen, robust to
     outliers) to the FRONT toe while it stands still. Returns ((b, a) right view, (b, a) left view), None
     where there are fewer than BEAM_MIN_FRAMES standing frames.
@@ -220,14 +224,17 @@ def beam_lines(win):
     Checked on 1405 sessions (old + new setup): sessions recorded the same day agree within ~1 mm, while the
     level moves 421-449 mm (right view) between recording days, even within one setup.
     A slope outside BEAM_SLOPE_RANGE is replaced by BEAM_SLOPE_DEFAULT (intercept refitted); the third value
-    returned lists the views where that happened."""
+    returned lists the views where that happened.
+    (v2.1) A view with fewer than BEAM_MIN_FRAMES standing frames is fitted again with the looser
+    BEAM_STILL_RETRY_M limit; the fourth value returned lists the views where that retry was used."""
+    still_m = BEAM_STILL_M if still_m is None else still_m
     lines, defaulted = [], []
     for side in ('Right', 'Left'):
         x, y = _xy(win, f'Paw/Tao/Front/{side}')
         line = None
         if x is not None:
             y = y.abs() if side == 'Right' else y
-            still = (np.hypot(x.diff(), y.diff()) < BEAM_STILL_M) & x.notna() & y.notna()
+            still = (np.hypot(x.diff(), y.diff()) < still_m) & x.notna() & y.notna()
             if still.sum() >= BEAM_MIN_FRAMES:
                 b, a = theilslopes(y[still], x[still])[:2]
                 lo, hi = BEAM_SLOPE_RANGE[side]
@@ -237,7 +244,15 @@ def beam_lines(win):
                     defaulted.append(side)
                 line = (b, a)
         lines.append(line)
-    return lines[0], lines[1], defaulted
+    retried = []
+    if still_m < BEAM_STILL_RETRY_M and (lines[0] is None or lines[1] is None):
+        r2, l2, d2, _ = beam_lines(win, still_m=BEAM_STILL_RETRY_M)
+        for i, (side, new) in enumerate((('Right', r2), ('Left', l2))):
+            if lines[i] is None and new is not None:
+                lines[i] = new
+                retried.append(side)
+                defaulted += [s for s in d2 if s == side]
+    return lines[0], lines[1], defaulted, retried
 
 
 def beam_y(pos, col, line):
@@ -572,7 +587,11 @@ def filter_excel_by_column(file_info_tuple, choice, animal_choice, experiment, o
                 if beam:
                     # Beam: tilted line from the standing front toe over the WHOLE walk (see beam_lines); heights
                     # are relative to the beam under each marker, so a paw below the beam is negative.
-                    floor_r, floor_l, defaulted = beam_lines(raw_win_real)
+                    floor_r, floor_l, defaulted, retried = beam_lines(raw_win_real)
+                    if retried:
+                        captured_warnings.append(
+                            f"Beam line in the {' and '.join(retried)} view fitted with the looser standing limit "
+                            f"({BEAM_STILL_RETRY_M * 1000:.1f} mm/frame): too few frames below {BEAM_STILL_M * 1000:.1f} mm/frame.")
                     if defaulted:
                         captured_warnings.append(
                             f"Beam tilt could not be fitted in the {' and '.join(defaulted)} view (front toe standing "
@@ -612,7 +631,12 @@ def filter_excel_by_column(file_info_tuple, choice, animal_choice, experiment, o
                         reason = "movement window is empty"
                     else:
                         reason = "hind toe has no tracked positions in the window"
-                    captured_warnings.append(f"Floor not estimated ({reason}); heights left as is.")
+                    # (v2.1) Raw camera coordinates are not heights: blank the columns of the view(s) without a floor so
+                    #        a failure shows as a gap in the merged data instead of an impossible value.
+                    no_floor = (right_cols if floor_r is None else []) + (left_cols if floor_l is None else [])
+                    df_kin_filtered[no_floor] = np.nan
+                    captured_warnings.append(f"Floor not estimated ({reason}); heights of that view blanked (NaN): "
+                                             f"{', '.join(no_floor)}.")
                 def fmt(f):  # beam line (slope, intercept) or floor value
                     return None if f is None else (f"{f[1]:.4f}{f[0]:+.4f}*X" if isinstance(f, tuple) else round(f, 4))
                 info.append(f"{'beam' if beam else 'floor'} R={fmt(floor_r)} L={fmt(floor_l)}")
